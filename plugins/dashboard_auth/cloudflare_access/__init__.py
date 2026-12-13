@@ -126,14 +126,15 @@ class CloudflareAccessProvider(DashboardAuthProvider):
     def revoke_session(self, *, refresh_token: str) -> None:
         return None
 
-    def logout_redirect(self) -> Optional[str]:
+    def logout_redirect(self) -> str:
         return "/cdn-cgi/access/logout"
 
     def request_identity_target(self) -> tuple[str, str]:
         return self._settings.dashboard_origin, self._settings.dashboard_host
 
     def verify_request_identity(self, *, headers: Mapping[str, str]) -> Optional[Session]:
-        values = headers.getlist(_HEADER) if hasattr(headers, "getlist") else [headers.get(_HEADER, "")]
+        getlist = getattr(headers, "getlist", None)
+        values = getlist(_HEADER) if callable(getlist) else [headers.get(_HEADER, "")]
         if len(values) != 1:
             return None
         token = values[0].strip()
@@ -146,7 +147,7 @@ class CloudflareAccessProvider(DashboardAuthProvider):
             raise ProviderError("Cloudflare Access signing keys are unavailable") from exc
         except (jwt.PyJWKClientError, jwt.InvalidTokenError):
             return None
-        except Exception:
+        except (ValueError, TypeError, KeyError):
             return None
         try:
             claims = jwt.decode(
@@ -187,7 +188,8 @@ def register(ctx) -> None:
     """Register only when direct Access mode has a complete target configuration."""
     global LAST_SKIP_REASON
     LAST_SKIP_REASON = ""
-    if os.environ.get("HERMES_CLOUDFLARE_ACCESS_DIRECT", "").strip() != "1":
+    from hermes_cli.dashboard_auth.direct_access import direct_access_enabled
+    if not direct_access_enabled():
         LAST_SKIP_REASON = "direct Cloudflare Access mode is disabled"
         return
     try:

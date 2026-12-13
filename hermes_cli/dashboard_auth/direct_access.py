@@ -1,9 +1,24 @@
 """Direct Access is authoritative, including when a legacy cookie or bearer is present."""
+import os
+from typing import Protocol, runtime_checkable
+
 from starlette.concurrency import run_in_threadpool
 from starlette.responses import JSONResponse, RedirectResponse
 
 from hermes_cli.dashboard_auth import ProviderError, get_provider
 from hermes_cli.dashboard_auth.public_paths import PUBLIC_API_PATHS
+
+
+def direct_access_enabled() -> bool:
+    # health: allow HX002 -- existing host-only Access requirement must survive profile/config changes
+    return os.environ.get("HERMES_CLOUDFLARE_ACCESS_DIRECT", "").strip() == "1"
+
+
+@runtime_checkable
+class DirectProvider(Protocol):
+    def request_identity_target(self) -> tuple[str, str]: ...
+    def verify_request_identity(self, *, headers): ...
+    def logout_redirect(self) -> str: ...
 
 
 async def authenticate(request, call_next):
@@ -16,7 +31,7 @@ async def authenticate(request, call_next):
         return await call_next(request)
 
     provider = get_provider("cloudflare-access")
-    if not getattr(provider, "supports_request_identity", False):
+    if not isinstance(provider, DirectProvider) or not getattr(provider, "supports_request_identity", False):
         return JSONResponse({"detail": "Cloudflare Access verifier unavailable"}, status_code=503)
     origin, host = provider.request_identity_target()
     if [h.lower() for h in request.headers.getlist("host")] != [host]:

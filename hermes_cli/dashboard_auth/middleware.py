@@ -14,7 +14,6 @@ redirected to ``/login``; ``/api/*`` routes get a 401 JSON envelope.
 from __future__ import annotations
 
 import logging
-import os
 from typing import Awaitable, Callable
 from urllib.parse import quote
 
@@ -30,6 +29,7 @@ from hermes_cli.dashboard_auth.cookies import (
     clear_session_cookies, clear_sso_attempt_cookie, detect_https, read_session_cookies,
     read_session_provider, read_sso_attempt_cookie, set_session_cookies,
     set_session_provider_cookie, set_sso_attempt_cookie)
+from hermes_cli.dashboard_auth.direct_access import authenticate, direct_access_enabled
 from hermes_cli.dashboard_auth.prefix import prefix_from_request
 from hermes_cli.dashboard_auth.public_paths import PUBLIC_API_PATHS
 from hermes_cli.dashboard_auth.refresh_singleflight import refresh_session_coalesced
@@ -316,8 +316,7 @@ async def gated_auth_middleware(
     """Engaged only when ``app.state.auth_required is True``."""
     if not getattr(request.app.state, "auth_required", False):
         return await call_next(request)
-    if os.environ.get("HERMES_CLOUDFLARE_ACCESS_DIRECT", "").strip() == "1":
-        from hermes_cli.dashboard_auth.direct_access import authenticate
+    if direct_access_enabled():
         return await authenticate(request, call_next)
     from hermes_cli.dashboard_auth.plugin_activation import has_plugin_activation_token
     if has_plugin_activation_token(request):
