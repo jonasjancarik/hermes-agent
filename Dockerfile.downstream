@@ -1,0 +1,36 @@
+# Hermes v1.0.3, linux/amd64. Keep the sealed environment and upstream TUI.
+FROM nousresearch/hermes-agent@sha256:e9dd9c02a6545a48f0f3d2c8540dfd5f84d1b2666bb14072adafacbaeaf4149d AS release
+WORKDIR /opt/hermes
+
+FROM release AS dashboard
+RUN python3 -c 'from pathlib import Path; from pm import ensure, installed_package; ensure("pnpm", explicit=True); Path("/usr/local/bin/pnpm").symlink_to(installed_package("pnpm").binary)'
+WORKDIR /build
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml .npmrc ./
+COPY pm/lock.json pm/
+COPY web/package.json web/
+COPY ui-tui/package.json ui-tui/
+COPY ui-tui/packages/hermes-ink/ ui-tui/packages/hermes-ink/
+COPY apps/shared/ apps/shared/
+COPY scripts/build/*.mjs scripts/build/
+RUN node scripts/build/node-deps.mjs --source /build --workspace web
+COPY web/ web/
+RUN node scripts/build/web.mjs --source /build --icons /build --out /products/web
+
+FROM release
+COPY scripts/whatsapp-bridge/ scripts/whatsapp-bridge/
+RUN cd scripts/whatsapp-bridge && npm ci --ignore-scripts --no-audit --no-fund \
+ && sha256sum package.json | cut -c1-16 > node_modules/.hermes-pkg-hash
+COPY agent/client_lifecycle.py agent/credential_pool.py agent/
+COPY hermes_cli/dashboard_auth/direct_access.py hermes_cli/dashboard_auth/middleware.py hermes_cli/dashboard_auth/
+COPY plugins/dashboard_auth/cloudflare_access/ plugins/dashboard_auth/cloudflare_access/
+ENV HERMES_WEB_DIST=/opt/hermes/downstream-web
+COPY --from=dashboard /products/web/ /opt/hermes/downstream-web/
+ARG FORK_REVISION
+LABEL org.opencontainers.image.source="https://github.com/jonasjancarik/hermes-agent" \
+      org.opencontainers.image.revision=$FORK_REVISION
+RUN printf '%s' "$FORK_REVISION" | grep -Eq '^[0-9a-f]{40}$' \
+ && printf '%s\n' "$FORK_REVISION" > /opt/hermes/.fork-revision \
+ && test -f "$HERMES_WEB_DIST/index.html" \
+ && (getent group 1000 >/dev/null || groupadd --gid 1000 hermes-runtime) \
+ && (getent passwd 1000 >/dev/null || useradd --uid 1000 --gid 1000 --home-dir /opt/data --no-create-home --shell /bin/sh hermes-runtime)
+USER 1000:1000
