@@ -20,7 +20,7 @@ FROM release
 COPY scripts/whatsapp-bridge/ scripts/whatsapp-bridge/
 RUN cd scripts/whatsapp-bridge && npm ci --ignore-scripts --no-audit --no-fund \
  && sha256sum package.json | cut -c1-16 > node_modules/.hermes-pkg-hash
-COPY agent/client_lifecycle.py agent/credential_pool.py agent/
+COPY agent/client_lifecycle.py agent/credential_pool.py agent/credential_pool_bound_refresh.py agent/
 COPY hermes_cli/dashboard_auth/direct_access.py hermes_cli/dashboard_auth/middleware.py hermes_cli/dashboard_auth/
 COPY plugins/dashboard_auth/cloudflare_access/ plugins/dashboard_auth/cloudflare_access/
 ENV HERMES_WEB_DIST=/opt/hermes/downstream-web

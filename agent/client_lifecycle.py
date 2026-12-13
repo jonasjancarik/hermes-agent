@@ -117,18 +117,6 @@ def _credential_locked(method):
     return locked
 
 
-def _matches_codex_row(row_id: str, token: str) -> bool:
-    """Only accept a rotated bearer mapped to the same persistent credential."""
-    if not token or not isinstance(row_id, str):
-        return False
-    try:
-        from agent.credential_pool import load_pool
-        return load_pool("openai-codex").entry_id_for_api_key(token) == row_id
-    except Exception:
-        logger.debug("Cannot confirm persisted Codex credential identity")
-        return False
-
-
 def _blank_key(key: Any) -> bool:
     return not (key.strip() if isinstance(key, str) else key)
 
@@ -675,6 +663,23 @@ class ClientLifecycleMixin:
     def _try_refresh_codex_client_credentials(self, *, force: bool = True) -> bool:
         if self.api_mode != "codex_responses" or self.provider not in {"openai-codex", "xai-oauth"}:
             return False
+        # A manual login belongs to the issuing row. Never ask the singleton
+        # resolver to choose (or force-refresh) an arbitrary pool fallback.
+        pool = getattr(self, "_credential_pool", None)
+        row_id = getattr(self, "_credential_pool_entry_id", None)
+        if (pool is not None and row_id and getattr(self, "provider", None) == "openai-codex"
+                and getattr(pool, "provider", None) == "openai-codex"):
+            row = next((e for e in pool.entries() if e.id == row_id), None)
+            if row is None:
+                return False
+            if row.source == "manual:device_code":
+                # The normal 401 pool path owns the POST and its retry budget.
+                peer = pool.try_refresh_matching(
+                    credential_id=row_id, api_key_hint=self.api_key, allow_post=False)
+                if peer is None or (peer.runtime_base_url or self.base_url).rstrip("/") != self.base_url.rstrip("/"):
+                    return False
+                return self._adopt_openai_credentials(
+                    peer.access_token, self.base_url, reason="openai-codex_credential_refresh")
         # No silent account swap: a non-singleton credential (manual pool entry, explicit api_key=) must not be
         # replaced by the device_code singleton's tokens — the pool's reactive recovery owns that case.
         try:
@@ -689,12 +694,7 @@ class ClientLifecycleMixin:
             return False
         singleton_key = str(singleton_now.get("api_key") or "").strip()
         old_key = str(self.api_key or "").strip()
-        pool_row = None
-        if self.provider == "openai-codex" and singleton_now.get("source") == "credential_pool":
-            pool_row = getattr(self, "_credential_pool_entry_id", None)
-            if pool_row and not _matches_codex_row(pool_row, singleton_key):
-                return False
-        if singleton_key and old_key and singleton_key != old_key and not pool_row:
+        if singleton_key and old_key and singleton_key != old_key:
             if self.provider == "xai-oauth" and _same_jwt_subject(singleton_key, old_key):
                 # Same account, newer token: a sibling process rotated the shared grant while this
                 # cached agent kept the old bearer. Adopting it is rotation catch-up, not a swap.
@@ -717,11 +717,6 @@ class ClientLifecycleMixin:
             return False
         api_key, base_url = creds.get("api_key"), creds.get("base_url")
         if not _valid_credential_pair(api_key, base_url):
-            return False
-        # Force-refresh may fall through to a different account. Recheck even
-        # when the first resolve returned the cached token.
-        if pool_row and (creds.get("source") != "credential_pool"
-                         or not _matches_codex_row(pool_row, api_key.strip())):
             return False
         # No NEW token minted (the resolver returns the same stale token when refresh fails) → False.
         if old_key and api_key.strip() == old_key:

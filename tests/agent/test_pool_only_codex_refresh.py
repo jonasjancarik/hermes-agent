@@ -1,133 +1,134 @@
-"""Regression coverage for rotating pool-only Codex OAuth credentials."""
-from __future__ import annotations
-
+"""A cached Codex client and a peer share a manual login but no singleton."""
 import base64
 import json
 import time
 from dataclasses import replace
-from types import SimpleNamespace
 
 import pytest
 
+from agent.agent_runtime_helpers import recover_with_credential_pool
+from agent.credential_pool import (
+    AUTH_TYPE_OAUTH, STATUS_DEAD, STATUS_EXHAUSTED, PooledCredential, load_pool,
+)
+from hermes_cli.auth import read_credential_pool, write_credential_pool
 
-def _future_jwt(subject: str) -> str:
-    header = base64.urlsafe_b64encode(b'{"alg":"none"}').rstrip(b"=").decode()
-    claims = json.dumps({"sub": subject, "exp": time.time() + 3600}).encode()
-    payload = base64.urlsafe_b64encode(claims).rstrip(b"=").decode()
-    return f"{header}.{payload}.signature"
-
-
-def test_cached_agent_adopts_rotated_token_from_its_own_pool_row(monkeypatch):
-    from agent.client_lifecycle import ClientLifecycleMixin
-
-    active = SimpleNamespace(
-        api_mode="codex_responses", provider="openai-codex", api_key="stale-token",
-        _credential_pool_entry_id="credential-a",
-    )
-    adopted = {}
-    active._adopt_openai_credentials = lambda key, url, *, reason: adopted.update(
-        api_key=key, base_url=url, reason=reason
-    ) or True
-
-    class PersistedPool:
-        def entry_id_for_api_key(self, key):
-            return "credential-a" if key == "fresh-token" else None
-
-    def resolve(*, force_refresh=False, **_):
-        return {
-            "api_key": "fresh-token", "base_url": "https://chatgpt.com/backend-api/codex",
-            "source": "credential_pool",
-        }
-
-    monkeypatch.setattr("hermes_cli.auth.resolve_codex_runtime_credentials", resolve)
-    monkeypatch.setattr("agent.credential_pool.load_pool", lambda _provider: PersistedPool())
-
-    assert ClientLifecycleMixin._try_refresh_codex_client_credentials(active, force=True) is True
-    assert adopted == {
-        "api_key": "fresh-token", "base_url": "https://chatgpt.com/backend-api/codex",
-        "reason": "openai-codex_credential_refresh",
-    }
+PROVIDER = "openai-codex"
+URL = "https://chatgpt.com/backend-api/codex"
 
 
-def test_cached_agent_refuses_different_pool_row(monkeypatch):
-    from agent.client_lifecycle import ClientLifecycleMixin
-
-    active = SimpleNamespace(
-        api_mode="codex_responses", provider="openai-codex", api_key="credential-a-token",
-        _credential_pool_entry_id="credential-a",
-    )
-    active._adopt_openai_credentials = lambda *_args, **_kwargs: pytest.fail("must not swap accounts")
-
-    class PersistedPool:
-        def entry_id_for_api_key(self, _key):
-            return "credential-b"
-
-    calls = []
-
-    def resolve(*, force_refresh=False, **_):
-        calls.append(force_refresh)
-        return {
-            "api_key": "credential-b-token", "base_url": "https://chatgpt.com/backend-api/codex",
-            "source": "credential_pool",
-        }
-
-    monkeypatch.setattr("hermes_cli.auth.resolve_codex_runtime_credentials", resolve)
-    monkeypatch.setattr("agent.credential_pool.load_pool", lambda _provider: PersistedPool())
-
-    assert ClientLifecycleMixin._try_refresh_codex_client_credentials(active, force=True) is False
-    assert calls == [False]
+def token(version, *, account="acct", sub="user", ttl=3600):
+    claims = {"sub": sub, "exp": int(time.time()) + ttl, "jti": version,
+              "https://api.openai.com/auth": {"chatgpt_account_id": account}}
+    payload = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip("=")
+    return f"e30.{payload}.sig"
 
 
-def test_cached_agent_refuses_pool_row_change_during_refresh(monkeypatch):
-    from agent.client_lifecycle import ClientLifecycleMixin
-
-    active = SimpleNamespace(
-        api_mode="codex_responses", provider="openai-codex", api_key="stale-token",
-        _credential_pool_entry_id="credential-a",
-    )
-    active._adopt_openai_credentials = lambda *_args, **_kwargs: pytest.fail("must not swap accounts")
-
-    class PersistedPool:
-        def entry_id_for_api_key(self, key):
-            return {"fresh-token": "credential-a", "other-token": "credential-b"}.get(key)
-
-    def resolve(*, force_refresh=False, **_):
-        token = "other-token" if force_refresh else "fresh-token"
-        return {
-            "api_key": token, "base_url": "https://chatgpt.com/backend-api/codex",
-            "source": "credential_pool",
-        }
-
-    monkeypatch.setattr("hermes_cli.auth.resolve_codex_runtime_credentials", resolve)
-    monkeypatch.setattr("agent.credential_pool.load_pool", lambda _provider: PersistedPool())
-
-    assert ClientLifecycleMixin._try_refresh_codex_client_credentials(active, force=True) is False
+def save(*rows):
+    write_credential_pool(PROVIDER, [row.to_dict() for row in rows])
 
 
-def test_pool_recovery_reads_rotated_manual_entry_before_refresh(tmp_path, monkeypatch):
-    from agent.credential_pool import AUTH_TYPE_OAUTH, CredentialPool, PooledCredential
-    from hermes_cli.auth import read_credential_pool, write_credential_pool
-
+@pytest.fixture
+def login(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
-    stale_token = _future_jwt("old")
-    fresh_token = _future_jwt("new")
-    stale = PooledCredential(
-        provider="openai-codex", id="credential-a", label="account", auth_type=AUTH_TYPE_OAUTH,
-        priority=0, source="manual:device_code", access_token=stale_token,
-        refresh_token="stale-refresh-token",
-    )
-    fresh = replace(stale, access_token=fresh_token, refresh_token="fresh-refresh-token")
-    write_credential_pool("openai-codex", [fresh.to_dict()])
-    assert read_credential_pool("openai-codex")[0]["access_token"] == fresh_token
+    row = PooledCredential(provider=PROVIDER, id="a", label="a", auth_type=AUTH_TYPE_OAUTH,
+                           priority=0, source="manual:device_code", access_token=token(1),
+                           refresh_token="grant-1", base_url=URL)
+    save(row)
+    pool = load_pool(PROVIDER)
+    posts = []
+    mint = {"access_token": token(3), "refresh_token": "grant-3"}
 
-    pool = CredentialPool("openai-codex", [stale])
-    monkeypatch.setattr(
-        pool, "_post_tokens_refresh",
-        lambda _entry: pytest.fail("must not replay stale refresh token"),
-    )
+    def refresh(access_token, refresh_token, **kwargs):
+        posts.append(refresh_token)
+        return mint
 
-    recovered = pool.try_refresh_matching(credential_id="credential-a")
+    monkeypatch.setattr("hermes_cli.auth.refresh_codex_oauth_pure", refresh)
+    from run_agent import AIAgent
 
-    assert recovered is not None
-    assert recovered.access_token == fresh_token
-    assert recovered.refresh_token == "fresh-refresh-token"
+    monkeypatch.setattr("tools.schemas.get_tool_definitions", lambda *a, **kw: [])
+    agent = AIAgent(provider=PROVIDER, api_mode="codex_responses", base_url=URL,
+                    model="gpt-5.4", api_key=row.access_token, credential_pool=pool,
+                    skip_context_files=True, skip_memory=True, quiet_mode=True)
+    assert agent._credential_pool_entry_id == row.id
+    return agent, row, posts, mint
+
+
+def recover(agent):
+    return recover_with_credential_pool(agent, status_code=401, has_retried_429=False)[0]
+
+
+@pytest.mark.parametrize("lane", ["client", "pool", "capped"])
+def test_same_owner_rotation_needs_no_post(login, lane):
+    agent, row, posts, _ = login
+    peer = replace(row, access_token=token(2), refresh_token="grant-2")
+    save(peer)
+    if lane == "client":
+        assert agent._try_refresh_codex_client_credentials(force=True)
+    elif lane == "pool":
+        assert recover(agent)
+    else:
+        got = agent._credential_pool.try_refresh_matching(credential_id=row.id, allow_post=False)
+        assert got and got.access_token == peer.access_token
+        assert not posts
+        return
+    assert agent.api_key == peer.access_token and not posts
+
+
+@pytest.mark.parametrize("change", [
+    {"id": "b"}, {"access_token": token(2, sub="other")}, {"access_token": token(2, account="other")},
+    {"access_token": token(2, sub=None)}, {"access_token": token(2, account=None)},
+    {"last_status": STATUS_DEAD}, {"last_status": STATUS_EXHAUSTED, "last_error_reset_at": time.time() + 600},
+    {"last_status": STATUS_DEAD, "access_token": token(2)},
+    {"last_status": STATUS_EXHAUSTED, "last_error_reset_at": time.time() + 600, "access_token": token(2)},
+])
+def test_unavailable_or_replaced_login_is_not_recovered(login, change):
+    agent, row, posts, _ = login
+    if "id" in change:
+        write_credential_pool(PROVIDER, [replace(row, **change).to_dict()], removed_ids=[row.id])
+        assert [r["id"] for r in read_credential_pool(PROVIDER)] == ["b"]
+    else:
+        save(replace(row, **change))
+    assert not recover(agent)
+    assert agent.api_key == row.access_token and not posts
+
+
+@pytest.mark.parametrize("peer_token", ["", token(2, ttl=-60)])
+@pytest.mark.parametrize("claims", [{}, {"sub": "other"}, {"account": "other"}, {"sub": None}])
+def test_refresh_checks_owner_before_commit(login, peer_token, claims):
+    agent, row, posts, mint = login
+    save(replace(row, access_token=peer_token, refresh_token="grant-2"))
+    mint["access_token"] = token(3, **claims)
+    assert recover(agent) is (not claims)
+    saved, = read_credential_pool(PROVIDER)
+    if claims:
+        assert agent.api_key == row.access_token
+        assert saved["last_status"] == STATUS_DEAD
+        assert saved.get("access_token") != mint["access_token"]
+        assert not load_pool(PROVIDER).try_refresh_matching(credential_id=row.id)
+    else:
+        assert agent.api_key == saved["access_token"] == mint["access_token"]
+    assert posts == ["grant-2"]
+
+
+def test_elapsed_cooldown_does_not_block_a_peer_rotation(login):
+    agent, row, posts, _ = login
+    peer = replace(row, access_token=token(2), refresh_token="grant-2",
+                   last_status=STATUS_EXHAUSTED, last_error_reset_at=time.time() - 10)
+    save(peer)
+    assert recover(agent)
+    assert agent.api_key == peer.access_token and not posts
+
+
+def test_removed_while_refreshing_does_not_rebind_the_client(login, monkeypatch):
+    agent, row, posts, mint = login
+    save(replace(row, access_token="", refresh_token="grant-2"))
+
+    def remove_during_exchange(access_token, refresh_token, **kwargs):
+        posts.append(refresh_token)
+        write_credential_pool(PROVIDER, [], removed_ids=[row.id])
+        return mint
+
+    monkeypatch.setattr("hermes_cli.auth.refresh_codex_oauth_pure", remove_during_exchange)
+    assert not recover(agent)
+    assert agent.api_key == row.access_token and posts == ["grant-2"]
+    assert not read_credential_pool(PROVIDER)
