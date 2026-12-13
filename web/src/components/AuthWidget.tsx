@@ -109,6 +109,11 @@ export function AuthWidget({ className }: AuthWidgetProps) {
   }
 
   const handleLogout = () => {
+    if (me.provider === "cloudflare-access") {
+      // Access owns this session. Its logout requires top-level navigation.
+      window.location.assign("/cdn-cgi/access/logout");
+      return;
+    }
     void api.logout();
   };
 
