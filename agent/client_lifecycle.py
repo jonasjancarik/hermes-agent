@@ -117,6 +117,18 @@ def _credential_locked(method):
     return locked
 
 
+def _matches_codex_row(row_id: str, token: str) -> bool:
+    """Only accept a rotated bearer mapped to the same persistent credential."""
+    if not token or not isinstance(row_id, str):
+        return False
+    try:
+        from agent.credential_pool import load_pool
+        return load_pool("openai-codex").entry_id_for_api_key(token) == row_id
+    except Exception:
+        logger.debug("Cannot confirm persisted Codex credential identity")
+        return False
+
+
 def _blank_key(key: Any) -> bool:
     return not (key.strip() if isinstance(key, str) else key)
 
@@ -677,7 +689,12 @@ class ClientLifecycleMixin:
             return False
         singleton_key = str(singleton_now.get("api_key") or "").strip()
         old_key = str(self.api_key or "").strip()
-        if singleton_key and old_key and singleton_key != old_key:
+        pool_row = None
+        if self.provider == "openai-codex" and singleton_now.get("source") == "credential_pool":
+            pool_row = getattr(self, "_credential_pool_entry_id", None)
+            if pool_row and not _matches_codex_row(pool_row, singleton_key):
+                return False
+        if singleton_key and old_key and singleton_key != old_key and not pool_row:
             if self.provider == "xai-oauth" and _same_jwt_subject(singleton_key, old_key):
                 # Same account, newer token: a sibling process rotated the shared grant while this
                 # cached agent kept the old bearer. Adopting it is rotation catch-up, not a swap.
@@ -700,6 +717,11 @@ class ClientLifecycleMixin:
             return False
         api_key, base_url = creds.get("api_key"), creds.get("base_url")
         if not _valid_credential_pair(api_key, base_url):
+            return False
+        # Force-refresh may fall through to a different account. Recheck even
+        # when the first resolve returned the cached token.
+        if pool_row and (creds.get("source") != "credential_pool"
+                         or not _matches_codex_row(pool_row, api_key.strip())):
             return False
         # No NEW token minted (the resolver returns the same stale token when refresh fails) → False.
         if old_key and api_key.strip() == old_key:

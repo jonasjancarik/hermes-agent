@@ -1458,7 +1458,10 @@ class CredentialPool(CredentialPoolSelectionMixin, CredentialPoolAdminMixin, Cre
         with self._refresh_locked(self._single_use_refresh_lock_timeout()):
             if self.provider == "openai-codex":
                 synced = self._sync_entry_from_pool_store(self._sync_entry_from_auth_store(entry))
-                if synced is not entry and not force and not self._entry_needs_refresh(synced):
+                # A peer already rotated the failed bearer while we waited for the lock.
+                newer = (entry.source == "manual:device_code" and synced.access_token
+                         and synced.access_token not in (entry.access_token, failed_key))
+                if synced is not entry and (not force or newer) and not self._entry_needs_refresh(synced):
                     return synced
                 return self._refresh_entry_impl(synced, force=force) if allow_post else None
             synced = self._sync_entry_from_pool_store(entry)
